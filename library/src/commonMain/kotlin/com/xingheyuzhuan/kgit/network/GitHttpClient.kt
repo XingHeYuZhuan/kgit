@@ -24,6 +24,8 @@ data class RemoteDiscoveryResult(
 class GitHttpClient(
     private val client: HttpClient = HttpClient()
 ) {
+    private val capabilitiesByRepo = mutableMapOf<String, Set<String>>()
+
     /**
      * 服务发现：获取远程仓库所有的 Ref 及其 HEAD 符号链接映射
      */
@@ -52,6 +54,7 @@ class GitHttpClient(
 
         val refList = mutableListOf<RemoteRef>()
         val symrefs = mutableMapOf<String, String>()
+        val capabilities = mutableSetOf<String>()
 
         for (line in pktLines) {
             if (line.isEmpty() || line[0] == '#'.code.toByte()) continue
@@ -62,8 +65,9 @@ class GitHttpClient(
 
             // 解析服务端 Capability 中的 symref 信息 (例如 symref=HEAD:refs/heads/main)
             if (parts.size > 1) {
-                val capabilities = parts[1].split(' ')
-                for (cap in capabilities) {
+                val capabilityTokens = parts[1].trim().split(' ')
+                capabilities.addAll(capabilityTokens.filter { it.isNotEmpty() })
+                for (cap in capabilityTokens) {
                     if (cap.startsWith("symref=")) {
                         val symVal = cap.removePrefix("symref=")
                         val symParts = symVal.split(':', limit = 2)
@@ -86,6 +90,7 @@ class GitHttpClient(
             }
         }
 
+        capabilitiesByRepo[cleanUrl] = capabilities
         return RemoteDiscoveryResult(refs = refList, symrefs = symrefs)
     }
 
@@ -100,8 +105,14 @@ class GitHttpClient(
     ): ByteArray {
         val cleanUrl = repoUrl.trimEnd('/').removeSuffix(".git")
         val requestUrl = "$cleanUrl.git/git-upload-pack"
+        val capabilities = capabilitiesByRepo[cleanUrl].orEmpty()
 
-        val bodyPayload = PktLine.encode("want $targetHash side-band-64k\n") + "0000" + PktLine.encode("done\n")
+        val wantLine = StringBuilder("want $targetHash side-band-64k")
+        if ("ofs-delta" in capabilities) {
+            wantLine.append(" ofs-delta")
+        }
+        wantLine.append('\n')
+        val bodyPayload = PktLine.encode(wantLine.toString()) + "0000" + PktLine.encode("done\n")
 
         val response: HttpResponse = client.post(requestUrl) {
             header(HttpHeaders.UserAgent, "git/2.39.0")
@@ -134,22 +145,27 @@ class GitHttpClient(
             if (payloadLen <= 0 || cursor + payloadLen > rawBytes.size) break
 
             val bandId = rawBytes[cursor].toInt() and 0xFF
-            val payload = rawBytes.copyOfRange(cursor + 1, cursor + payloadLen)
+            val payloadStart = cursor + 1
+            val payloadSize = payloadLen - 1
             cursor += payloadLen
 
             when (bandId) {
                 1 -> {
-                    packBuffer.write(payload)
-                    progressMonitor?.update(payload.size)
+                    packBuffer.write(rawBytes, payloadStart, payloadSize)
+                    progressMonitor?.update(payloadSize)
                 }
                 2 -> {
-                    val progressText = payload.decodeToString().trimEnd('\n', '\r')
+                    val progressText = rawBytes.decodeToString(payloadStart, payloadStart + payloadSize)
+                        .trimEnd('\n', '\r')
                     if (progressText.isNotBlank()) {
                         progressMonitor?.beginTask(progressText, ProgressMonitor.UNKNOWN)
                     }
                 }
                 3 -> {
-                    error("Git Server Error: ${payload.decodeToString()}")
+                    error(
+                        "Git Server Error: " +
+                            rawBytes.decodeToString(payloadStart, payloadStart + payloadSize)
+                    )
                 }
             }
         }
@@ -162,6 +178,7 @@ class GitHttpClient(
             error("Valid PACK data stream not found in response")
         }
 
+        if (packIndex == 0) return packBytes
         return packBytes.copyOfRange(packIndex, packBytes.size)
     }
 

@@ -2,17 +2,14 @@ package com.xingheyuzhuan.kgit.pack
 
 import com.xingheyuzhuan.kgit.logging.ProgressMonitor
 import com.xingheyuzhuan.kgit.model.*
-import okio.Buffer
 import okio.ByteString.Companion.toByteString
-import okio.Source
-import okio.inflate
 
 class PackParser(
     private val packBytes: ByteArray,
     private val progressMonitor: ProgressMonitor? = null
 ) {
 
-    private data class RawObject(
+    private class RawObject(
         val type: ObjectType,
         val data: ByteArray,
         val offset: Int,
@@ -20,73 +17,134 @@ class PackParser(
         var baseSha1: String? = null
     )
 
+    private class PackReader(private val data: ByteArray) {
+        var position: Int = 0
+
+        fun readInt(): Int {
+            if (position + 4 > data.size) {
+                error("Unexpected end of packfile at offset $position")
+            }
+            val value = ((data[position].toInt() and 0xFF) shl 24) or
+                ((data[position + 1].toInt() and 0xFF) shl 16) or
+                ((data[position + 2].toInt() and 0xFF) shl 8) or
+                (data[position + 3].toInt() and 0xFF)
+            position += 4
+            return value
+        }
+
+        private fun readUnsignedByte(): Int {
+            if (position >= data.size) {
+                error("Unexpected end of packfile at offset $position")
+            }
+            return data[position++].toInt() and 0xFF
+        }
+
+        fun readObjectTypeAndSize(): Pair<Int, Long> {
+            var b = readUnsignedByte()
+            val type = (b shr 4) and 0x07
+            var size = (b and 0x0F).toLong()
+            var shift = 4
+
+            while ((b and 0x80) != 0) {
+                b = readUnsignedByte()
+                size = size or ((b and 0x7F).toLong() shl shift)
+                shift += 7
+            }
+            return Pair(type, size)
+        }
+
+        fun readOffsetVarint(): Int {
+            var b = readUnsignedByte()
+            var offset = b and 0x7F
+            while ((b and 0x80) != 0) {
+                b = readUnsignedByte()
+                offset = ((offset + 1) shl 7) or (b and 0x7F)
+            }
+            return offset
+        }
+
+        fun readBaseSha1Hex(): String {
+            if (position + 20 > data.size) {
+                error("Unexpected end of packfile at offset $position")
+            }
+            val value = data.copyOfRange(position, position + 20).toHexString()
+            position += 20
+            return value
+        }
+    }
+
     fun parse(): List<GitObject> {
-        val source = Buffer().write(packBytes)
-        val startBytesSize = source.size
+        if (packBytes.size < 12) {
+            error("Invalid Packfile length: ${packBytes.size}")
+        }
 
         // 1. 校验魔数 "PACK"
-        val packMagic = source.readUtf8(4)
+        val packMagic = packBytes.decodeToString(0, 4)
         if (packMagic != "PACK") {
             error("Invalid Packfile header: $packMagic")
         }
 
+        val reader = PackReader(packBytes)
+        reader.position = 4
+
         // 2. 读取版本号 (4 字节) 和对象总数 (4 字节)
-        val version = source.readInt()
+        val version = reader.readInt()
         if (version != 2) {
             error("Unsupported Packfile version: $version")
         }
-        val objectCount = source.readInt()
+        val objectCount = reader.readInt()
 
         val rawObjects = mutableListOf<RawObject>()
-        val offsetMap = mutableMapOf<Int, RawObject>()
 
         // 3. 逐个流式解析原始二进制对象
-        val checksumSize = 20L
-        for (i in 0 until objectCount) {
-            if (source.size <= checksumSize) {
+        progressMonitor?.beginTask("Parsing packfile", objectCount)
+        val checksumSize = 20
+        var parsedCount = 0
+        while (parsedCount < objectCount) {
+            if (packBytes.size - reader.position <= checksumSize) {
                 break
             }
 
-            val objectOffset = (startBytesSize - source.size).toInt()
-            val (typeInt, _) = readObjectTypeAndSize(source)
+            val objectOffset = reader.position
+            val (typeInt, objectSize) = reader.readObjectTypeAndSize()
 
             when (typeInt) {
                 1, 2, 3, 4 -> { // COMMIT, TREE, BLOB, TAG
                     val type = ObjectType.fromValue(typeInt)!!
-                    val decompressed = decompressZlib(source)
-                    val rawObj = RawObject(type, decompressed, objectOffset)
-                    rawObjects.add(rawObj)
-                    offsetMap[objectOffset] = rawObj
+                    val decompressed = readObjectData(reader, objectSize)
+                    rawObjects.add(RawObject(type, decompressed, objectOffset))
                 }
                 6 -> { // OFS_DELTA
-                    val baseOffsetDelta = readOffsetVarint(source)
+                    val baseOffsetDelta = reader.readOffsetVarint()
                     val baseOffset = objectOffset - baseOffsetDelta
-                    val decompressed = decompressZlib(source)
-                    val rawObj = RawObject(
-                        type = ObjectType.OFS_DELTA,
-                        data = decompressed,
-                        offset = objectOffset,
-                        baseOffset = baseOffset
+                    val decompressed = readObjectData(reader, objectSize)
+                    rawObjects.add(
+                        RawObject(
+                            type = ObjectType.OFS_DELTA,
+                            data = decompressed,
+                            offset = objectOffset,
+                            baseOffset = baseOffset
+                        )
                     )
-                    rawObjects.add(rawObj)
-                    offsetMap[objectOffset] = rawObj
                 }
                 7 -> { // REF_DELTA
-                    val baseSha1Bytes = source.readByteArray(20)
-                    val baseSha1 = baseSha1Bytes.toHexString()
-                    val decompressed = decompressZlib(source)
-                    val rawObj = RawObject(
-                        type = ObjectType.REF_DELTA,
-                        data = decompressed,
-                        offset = objectOffset,
-                        baseSha1 = baseSha1
+                    val baseSha1 = reader.readBaseSha1Hex()
+                    val decompressed = readObjectData(reader, objectSize)
+                    rawObjects.add(
+                        RawObject(
+                            type = ObjectType.REF_DELTA,
+                            data = decompressed,
+                            offset = objectOffset,
+                            baseSha1 = baseSha1
+                        )
                     )
-                    rawObjects.add(rawObj)
-                    offsetMap[objectOffset] = rawObj
                 }
                 else -> error("Unknown Git object type: $typeInt")
             }
+            progressMonitor?.update(1)
+            parsedCount++
         }
+        progressMonitor?.endTask()
 
         // 4. 校验 Packfile 文件尾部 20 字节 SHA-1 校验和
         if (packBytes.size >= 20) {
@@ -99,124 +157,78 @@ class PackParser(
             error("Invalid Packfile length: missing 20-byte checksum trailer")
         }
 
-        // 5. 递归还原 Delta 对象并构建 SHA-1 动态索引池
+        // 5. 还原 Delta 对象并构建 SHA-1 动态索引池
         val resolvedByOffset = mutableMapOf<Int, GitObject>()
-        val sha1Map = mutableMapOf<String, GitObject>()
 
         val deltaCount = rawObjects.count { it.type == ObjectType.OFS_DELTA || it.type == ObjectType.REF_DELTA }
         if (deltaCount > 0) {
             progressMonitor?.beginTask("Resolving deltas", deltaCount)
         }
 
-        fun resolveRawObject(raw: RawObject): GitObject {
-            resolvedByOffset[raw.offset]?.let { return it }
+        // OFS_DELTA 按基对象偏移索引，REF_DELTA 按基对象 SHA-1 索引
+        val ofsDependents = mutableMapOf<Int, MutableList<RawObject>>()
+        val refDependents = mutableMapOf<String, MutableList<RawObject>>()
+        val queue = ArrayDeque<RawObject>()
 
-            val isDelta = raw.type == ObjectType.OFS_DELTA || raw.type == ObjectType.REF_DELTA
-
-            val finalObject = when (raw.type) {
-                ObjectType.COMMIT, ObjectType.TREE, ObjectType.BLOB, ObjectType.TAG -> {
-                    createGitObject(raw.type, raw.data)
-                }
-                ObjectType.OFS_DELTA -> {
-                    val parentRaw = offsetMap[raw.baseOffset]
-                        ?: error("OFS_DELTA base object offset not found: ${raw.baseOffset}")
-                    val parentGitObj = resolveRawObject(parentRaw)
-                    val restoredBytes = Delta.applyDelta(parentGitObj.rawData, raw.data)
-                    createGitObject(parentGitObj.type, restoredBytes)
-                }
-                ObjectType.REF_DELTA -> {
-                    val targetSha1 = raw.baseSha1!!
-                    var parentGitObj = sha1Map[targetSha1]
-
-                    // 若缓存未命中，在所有对象中动态解析匹配（支持基准对象本身也是 Delta 的场景）
-                    if (parentGitObj == null) {
-                        for (candidate in rawObjects) {
-                            if (candidate.offset == raw.offset) continue
-                            val resolvedCandidate = resolveRawObject(candidate)
-                            if (resolvedCandidate.sha1 == targetSha1) {
-                                parentGitObj = resolvedCandidate
-                                break
-                            }
-                        }
-                    }
-
-                    val parent = parentGitObj
-                        ?: error("REF_DELTA base SHA-1 not found: $targetSha1")
-
-                    val restoredBytes = Delta.applyDelta(parent.rawData, raw.data)
-                    createGitObject(parent.type, restoredBytes)
+        for (raw in rawObjects) {
+            when (raw.type) {
+                ObjectType.OFS_DELTA -> ofsDependents.getOrPut(raw.baseOffset!!) { mutableListOf() }.add(raw)
+                ObjectType.REF_DELTA -> refDependents.getOrPut(raw.baseSha1!!) { mutableListOf() }.add(raw)
+                else -> {
+                    val resolved = createGitObject(raw.type, raw.data)
+                    resolvedByOffset[raw.offset] = resolved
+                    queue.add(raw)
                 }
             }
+        }
 
-            resolvedByOffset[raw.offset] = finalObject
-            sha1Map[finalObject.sha1] = finalObject
-
-            if (isDelta) {
+        fun resolveDependents(dependents: List<RawObject>?, baseObject: GitObject) {
+            if (dependents == null) return
+            for (delta in dependents) {
+                if (delta.offset in resolvedByOffset) continue
+                val restoredBytes = Delta.applyDelta(baseObject.rawData, delta.data)
+                val resolved = createGitObject(baseObject.type, restoredBytes)
+                resolvedByOffset[delta.offset] = resolved
+                queue.add(delta)
                 progressMonitor?.update(1)
             }
-
-            return finalObject
         }
 
-        // 第一阶段：优先解析非 REF_DELTA 对象（Base 对象及 OFS_DELTA），填充 sha1Map 索引池
-        for (raw in rawObjects) {
-            if (raw.type != ObjectType.REF_DELTA) {
-                resolveRawObject(raw)
-            }
+        while (queue.isNotEmpty()) {
+            val base = queue.removeFirst()
+            val baseObject = resolvedByOffset.getValue(base.offset)
+            resolveDependents(ofsDependents.remove(base.offset), baseObject)
+            resolveDependents(refDependents.remove(baseObject.sha1), baseObject)
         }
 
-        // 第二阶段：全量还原所有对象
-        val resultList = rawObjects.map { resolveRawObject(it) }
+        if (resolvedByOffset.size != rawObjects.size) {
+            val unresolved = rawObjects.firstOrNull { it.offset !in resolvedByOffset }
+            error(
+                "Failed to resolve delta object at offset ${unresolved?.offset} " +
+                    "(base: ${unresolved?.baseOffset ?: unresolved?.baseSha1})"
+            )
+        }
 
         if (deltaCount > 0) {
             progressMonitor?.endTask()
         }
 
-        return resultList
+        return rawObjects.map { resolvedByOffset.getValue(it.offset) }
     }
 
-    private fun readObjectTypeAndSize(source: okio.BufferedSource): Pair<Int, Long> {
-        var b = source.readByte().toInt() and 0xFF
-        val type = (b shr 4) and 0x07
-        var size = (b and 0x0F).toLong()
-        var shift = 4
-
-        while ((b and 0x80) != 0) {
-            b = source.readByte().toInt() and 0xFF
-            size = size or ((b and 0x7F).toLong() shl shift)
-            shift += 7
+    /**
+     * 解压当前游标处的一条 zlib 流，并按实际消费的输入字节数推进游标。
+     */
+    private fun readObjectData(
+        reader: PackReader,
+        expectedSize: Long,
+    ): ByteArray {
+        require(expectedSize in 0 until Int.MAX_VALUE.toLong()) {
+            "Object size out of range: $expectedSize"
         }
-        return Pair(type, size)
-    }
-
-    private fun readOffsetVarint(source: okio.BufferedSource): Int {
-        var b = source.readByte().toInt() and 0xFF
-        var offset = b and 0x7F
-        while ((b and 0x80) != 0) {
-            b = source.readByte().toInt() and 0xFF
-            offset = ((offset + 1) shl 7) or (b and 0x7F)
-        }
-        return offset
-    }
-
-    private fun decompressZlib(source: okio.BufferedSource): ByteArray {
-        val oneByteSource = object : Source {
-            override fun read(sink: Buffer, byteCount: Long): Long {
-                if (source.exhausted()) return -1L
-                return source.read(sink, minOf(byteCount, 1L))
-            }
-            override fun timeout() = source.timeout()
-            override fun close() {}
-        }
-
-        val inflaterSource = oneByteSource.inflate()
-        val resultBuffer = Buffer()
-        try {
-            resultBuffer.writeAll(inflaterSource)
-        } finally {
-            inflaterSource.close()
-        }
-        return resultBuffer.readByteArray()
+        val inflated = inflateZlib(packBytes, reader.position, expectedSize.toInt())
+        reader.position += inflated.consumed
+        return inflated.bytes
     }
 
     private fun createGitObject(type: ObjectType, rawData: ByteArray): GitObject {
@@ -290,15 +302,15 @@ class PackParser(
 
         return TreeObject(sha1, rawData, entries)
     }
+}
 
-    private fun ByteArray.toHexString(): String {
-        val hexChars = "0123456789abcdef"
-        val result = StringBuilder(size * 2)
-        for (byte in this) {
-            val i = byte.toInt() and 0xFF
-            result.append(hexChars[i shr 4])
-            result.append(hexChars[i and 0x0F])
-        }
-        return result.toString()
+private fun ByteArray.toHexString(): String {
+    val hexChars = "0123456789abcdef"
+    val result = StringBuilder(size * 2)
+    for (byte in this) {
+        val i = byte.toInt() and 0xFF
+        result.append(hexChars[i shr 4])
+        result.append(hexChars[i and 0x0F])
     }
+    return result.toString()
 }

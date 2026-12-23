@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "io.github.xingheyuzhuan"
-version = "1.0.3"
+version = "1.0.4"
 
 kotlin {
     applyDefaultHierarchyTemplate()

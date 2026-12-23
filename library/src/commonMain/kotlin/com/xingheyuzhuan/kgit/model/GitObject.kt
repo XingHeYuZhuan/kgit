@@ -1,6 +1,9 @@
 package com.xingheyuzhuan.kgit.model
 
 import okio.Buffer
+import okio.HashingSink
+import okio.Sink
+import okio.Timeout
 
 /**
  * Git 底层对象类型枚举
@@ -70,5 +73,19 @@ fun calculateGitSha1(typeStr: String, rawData: ByteArray): String {
     val buffer = Buffer()
     buffer.write(header)
     buffer.write(rawData)
-    return buffer.sha1().hex()
+    val hashingSink = HashingSink.sha1(discardSink)
+    hashingSink.write(buffer, buffer.size)
+    val hash = hashingSink.hash
+    hashingSink.close()
+    return hash.hex()
+}
+
+private val discardSink = object : Sink {
+    override fun write(source: Buffer, byteCount: Long) {
+        source.skip(byteCount)
+    }
+
+    override fun flush() {}
+    override fun close() {}
+    override fun timeout(): Timeout = Timeout.NONE
 }

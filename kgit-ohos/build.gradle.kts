@@ -3,11 +3,13 @@ plugins {
 }
 
 group = "io.github.xingheyuzhuan"
-version = "1.0.3-ohos"
+version = "1.0.4-ohos"
 
 kotlin {
     ohosArm64()
     ohosX64()
+
+    applyDefaultHierarchyTemplate()
 
     sourceSets {
         getByName("commonMain") {
@@ -18,6 +20,10 @@ kotlin {
                 implementation(libs.ktor.client.curl)
                 implementation(libs.kotlinx.coroutines.core)
             }
+        }
+
+        getByName("nativeMain") {
+            kotlin.srcDirs("../library/src/nativeMain/kotlin")
         }
 
         getByName("commonTest") {

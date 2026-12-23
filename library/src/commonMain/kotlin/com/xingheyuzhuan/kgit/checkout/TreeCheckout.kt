@@ -37,6 +37,8 @@ object TreeCheckout {
         }
 
         fileSystem.createDirectories(targetDir)
+        val createdDirs = mutableSetOf<Path>()
+        createdDirs.add(targetDir)
         walk(
             store = store,
             currentTree = rootTree,
@@ -44,7 +46,8 @@ object TreeCheckout {
             currentPath = "",
             fileSystem = fileSystem,
             filter = filter,
-            progressMonitor = progressMonitor
+            progressMonitor = progressMonitor,
+            createdDirs = createdDirs
         )
 
         if (totalFiles > 0) {
@@ -59,7 +62,8 @@ object TreeCheckout {
         currentPath: String,
         fileSystem: FileSystem,
         filter: ((String) -> Boolean)?,
-        progressMonitor: ProgressMonitor?
+        progressMonitor: ProgressMonitor?,
+        createdDirs: MutableSet<Path>
     ) {
         for (entry in currentTree.entries) {
             val relativePath = if (currentPath.isEmpty()) entry.name else "$currentPath/${entry.name}"
@@ -68,7 +72,16 @@ object TreeCheckout {
             if (isDirectory) {
                 val subTree = store.getAs<TreeObject>(entry.sha1)
                     ?: error("Sub-tree object not found: ${entry.sha1} (path: $relativePath)")
-                walk(store, subTree, baseDir, relativePath, fileSystem, filter, progressMonitor)
+                walk(
+                    store,
+                    subTree,
+                    baseDir,
+                    relativePath,
+                    fileSystem,
+                    filter,
+                    progressMonitor,
+                    createdDirs
+                )
             } else {
                 if (filter != null && !filter(relativePath)) {
                     continue
@@ -80,7 +93,9 @@ object TreeCheckout {
                 val filePath = baseDir / relativePath
 
                 filePath.parent?.let { parentPath ->
-                    fileSystem.createDirectories(parentPath)
+                    if (createdDirs.add(parentPath)) {
+                        fileSystem.createDirectories(parentPath)
+                    }
                 }
 
                 fileSystem.write(filePath) {

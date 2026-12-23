@@ -228,6 +228,7 @@ class CloneCommand {
         gitDir: Path,
         gitObjects: List<GitObject>
     ) {
+        val createdDirs = mutableSetOf<String>()
         for (obj in gitObjects) {
             val dirName = obj.sha1.substring(0, 2)
             val fileName = obj.sha1.substring(2)
@@ -236,7 +237,9 @@ class CloneCommand {
 
             if (fileSystem.exists(objectPath)) continue
 
-            fileSystem.createDirectories(objectDir)
+            if (createdDirs.add(dirName)) {
+                fileSystem.createDirectories(objectDir)
+            }
 
             // 构建 Loose Object 数据头: "type length\0payload"
             val header = "${obj.type.typeStr} ${obj.rawData.size}\u0000".encodeToByteArray()
