@@ -1,8 +1,8 @@
 [versions]
-kotlin = "2.4.21-0.2.0-04"
-okio = "3.17.0-0.1.0-07"
+kotlin = "2.4.21-0.1.0"
+okio = "3.17.0-0.1.0-08"
 ktor = "3.5.1-0.2.0-01"
-coroutines = "1.11.0-0.1.0-07"
+coroutines = "1.11.0-0.1.0-08"
 
 [libraries]
 okio = { module = "com.squareup.okio:okio", version.ref = "okio" }
